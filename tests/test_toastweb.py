@@ -312,7 +312,14 @@ class InstallTransactionTests(unittest.TestCase):
                 "--non-interactive",
             ]
         )
-        for name in ("require_host", "check_ports", "check_other_acme", "ensure_dependencies", "http_probe"):
+        for name in (
+            "require_host",
+            "check_ports",
+            "check_other_acme",
+            "ensure_dependencies",
+            "http_probe",
+            "verify_backend_ready",
+        ):
             patcher = mock.patch.object(tw, name)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -483,6 +490,206 @@ class InstallTransactionTests(unittest.TestCase):
         after_failure = tw.load_state(self.paths) or self.fail("Missing recovered state")
         self.assertEqual(after_failure["active_release"], initial["active_release"])
         self.assertEqual(self.paths.current.resolve().name, initial["active_release"])
+
+
+class TransactionAndPlanRegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.paths = tw.Paths(Path(self.temporary.name))
+
+    def test_rollback_starts_inactive_service_before_nginx_config_test(self) -> None:
+        tw.write_atomic(self.paths.config, tw.MARKER + "\nold config\n")
+        tw.write_atomic(
+            self.paths.state,
+            json.dumps({"managed_by": tw.OWNER, "domain": "notes.example.org", "port": 8443}),
+            0o600,
+        )
+        calls: list[list[str]] = []
+        runtime_ready = False
+
+        def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal runtime_ready
+            calls.append(args)
+            if args == ["systemctl", "is-active", "--quiet", tw.SERVICE]:
+                return completed(args, 0 if len(calls) == 1 else 3)
+            if args == ["systemctl", "start", tw.SERVICE]:
+                runtime_ready = True
+            if args[:2] == ["/usr/sbin/nginx", "-t"] and not runtime_ready:
+                raise tw.ToastError("missing RuntimeDirectory before service start")
+            return completed(args)
+
+        with mock.patch.object(tw, "run", side_effect=fake_run), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(tw.ToastError):
+                with tw.Transaction(self.paths):
+                    tw.write_atomic(self.paths.config, tw.MARKER + "\nbroken config\n")
+                    raise tw.ToastError("simulated failure")
+
+        start_idx = calls.index(["systemctl", "start", tw.SERVICE])
+        check_idx = calls.index(["/usr/sbin/nginx", "-t", "-c", str(self.paths.config)])
+        self.assertLess(start_idx, check_idx)
+        self.assertIn("old config", self.paths.config.read_text(encoding="utf-8"))
+
+    def test_rollback_checks_nginx_before_reload_when_service_is_still_active(self) -> None:
+        tw.write_atomic(self.paths.config, tw.MARKER + "\nold config\n")
+        calls: list[list[str]] = []
+
+        def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            return completed(args)
+
+        with mock.patch.object(tw, "run", side_effect=fake_run), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(tw.ToastError):
+                with tw.Transaction(self.paths):
+                    raise tw.ToastError("simulated failure")
+
+        check_idx = calls.index(["/usr/sbin/nginx", "-t", "-c", str(self.paths.config)])
+        reload_idx = calls.index(["systemctl", "reload", tw.SERVICE])
+        self.assertLess(check_idx, reload_idx)
+
+    def test_interrupted_backup_and_release_leave_no_unregistered_directories(self) -> None:
+        tw.write_atomic(self.paths.config, tw.MARKER + "\nconfig\n")
+        with (
+            mock.patch.object(tw, "run", return_value=completed([])),
+            mock.patch.object(tw, "write_atomic", side_effect=OSError("disk full")),
+            self.assertRaises(OSError),
+        ):
+            with tw.Transaction(self.paths):
+                pass
+        self.assertEqual(list(self.paths.backups.iterdir()), [])
+
+        source = self.paths.at("/source-site")
+        tw.write_atomic(source / "index.html", "hello")
+        with mock.patch.object(tw, "write_atomic", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            tw.create_release(self.paths, source, "Title", "Desc", "notes.example.org", builtin=False)
+        self.assertEqual(list(self.paths.releases.iterdir()), [])
+        self.assertEqual(list(self.paths.release_records.iterdir()) if self.paths.release_records.exists() else [], [])
+
+    def test_verify_backend_ready_retries_and_install_rolls_back_on_probe_failure(self) -> None:
+        state = {"domain": "docs.example.org", "port": 8443}
+        with (
+            mock.patch.object(tw, "verify_package_backend", side_effect=[tw.ToastError("1"), tw.ToastError("2"), None]),
+            mock.patch.object(tw.time, "sleep") as sleep,
+        ):
+            tw.verify_backend_ready(state)
+        self.assertEqual(sleep.call_count, 2)
+
+        old_state = {
+            "managed_by": tw.OWNER,
+            "version": "0.3.1",
+            "domain": "docs.example.org",
+            "email": "ops@example.org",
+            "port": 8443,
+            "worker_connections": 512,
+            "http_redirect": False,
+            "package_upgrade_restart": False,
+            "keep_releases": 5,
+            "keep_backups": 5,
+            "content_type": "builtin",
+            "theme": "docs",
+            "active_release": "20260101T000000-00000001",
+            "previous_release": None,
+        }
+        tw.write_atomic(self.paths.state, json.dumps(old_state), 0o600)
+        tw.write_atomic(self.paths.config, tw.MARKER + "\nprevious config\n")
+        tw.write_atomic(self.paths.unit, tw.MARKER + "\nprevious unit\n")
+        tw.write_atomic(self.paths.renew_unit, tw.MARKER + "\nprevious renew\n")
+        tw.write_atomic(self.paths.renew_timer, tw.MARKER + "\nprevious timer\n")
+        tw.write_atomic(self.paths.executable, tw.MARKER + "\nprevious bin\n")
+        tw.write_atomic(self.paths.hook, tw.MARKER + "\nprevious hook\n")
+        tw.write_atomic(self.paths.logrotate, tw.MARKER + "\nprevious logrotate\n")
+        tw.write_atomic(self.paths.app / ".toastweb-managed", tw.OWNER + "\n")
+        lineage = self.paths.lineage("docs.example.org")
+        tw.write_atomic(lineage / "fullchain.pem", "CERT")
+        tw.write_atomic(lineage / "privkey.pem", "KEY", 0o600)
+
+        args = tw.parser().parse_args(
+            [
+                "install",
+                "--domain",
+                "docs.example.org",
+                "--email",
+                "ops@example.org",
+                "--accept-tos",
+                "--confirm-port-80",
+                "--non-interactive",
+            ]
+        )
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[0] == "systemctl" and cmd[1] in {"is-active", "is-enabled"}:
+                return completed(cmd, 0)
+            return completed(cmd)
+
+        with (
+            mock.patch.object(tw, "require_host"),
+            mock.patch.object(tw, "operation_lock", return_value=contextlib.nullcontext()),
+            mock.patch.object(tw, "check_ports"),
+            mock.patch.object(tw, "check_dns", return_value={"192.0.2.1"}),
+            mock.patch.object(tw, "check_other_acme"),
+            mock.patch.object(tw, "ensure_dependencies"),
+            mock.patch.object(tw, "modern_nginx", return_value=True),
+            mock.patch.object(tw, "ipv6_available", return_value=False),
+            mock.patch.object(tw, "install_bundle"),
+            mock.patch.object(tw, "create_release", return_value="20260102T000000-00000002"),
+            mock.patch.object(tw, "activate_release"),
+            mock.patch.object(tw, "http_probe"),
+            mock.patch.object(tw, "run", side_effect=fake_run),
+            mock.patch.object(tw, "verify_backend_ready", side_effect=tw.ToastError("TLS probe failed")),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(tw.ToastError, "TLS probe failed"):
+                tw.install(args, self.paths)
+
+        self.assertEqual(tw.read_json(self.paths.state)["active_release"], "20260101T000000-00000001")
+        self.assertIn("previous config", self.paths.config.read_text(encoding="utf-8"))
+
+    def test_build_plan_matches_reinstall_policies_and_handles_permissions(self) -> None:
+        existing = {
+            "managed_by": tw.OWNER,
+            "domain": "docs.example.org",
+            "port": 8443,
+            "worker_connections": 2048,
+            "keep_releases": 3,
+            "keep_backups": 4,
+            "http_redirect": True,
+            "package_upgrade_restart": True,
+            "monitor": {"enabled": True},
+            "content_type": "builtin",
+            "theme": "api",
+            "title": "Existing Title",
+            "description": "Existing Desc",
+        }
+        tw.write_atomic(self.paths.state, json.dumps(existing), 0o600)
+        args = tw.parser().parse_args(["plan", "--domain", "docs.example.org", "--email", "ops@example.org"])
+        plan = tw.build_plan(args, self.paths)
+        self.assertEqual(plan["theme"], "api")
+        self.assertEqual(plan["title"], "Existing Title")
+        self.assertEqual(plan["description"], "Existing Desc")
+        self.assertEqual(plan["worker_connections"], 2048)
+        self.assertEqual(plan["file_descriptor_limit"], 8192)
+        self.assertEqual(plan["keep_releases"], 3)
+        self.assertEqual(plan["keep_backups"], 4)
+        self.assertTrue(plan["http_redirect"])
+        self.assertTrue(plan["package_upgrade_restart"])
+        self.assertTrue(plan["monitor_enabled"])
+
+        mismatch = tw.parser().parse_args(["plan", "--domain", "other.example.org", "--email", "ops@example.org"])
+        with self.assertRaisesRegex(tw.ToastError, "Domain/port migration"):
+            tw.build_plan(mismatch, self.paths)
+
+        denied = tw.ToastError("Cannot read JSON")
+        denied.__cause__ = PermissionError("denied")
+        with mock.patch.object(tw, "load_state", side_effect=denied):
+            fallback = tw.build_plan(args, self.paths)
+        self.assertEqual(fallback["theme"], "docs")
+        self.assertEqual(fallback["worker_connections"], 512)
+        self.assertFalse(fallback["package_upgrade_restart"])
+
+        tw.write_atomic(self.paths.state, "{broken", 0o600)
+        with self.assertRaises(tw.ToastError):
+            tw.build_plan(args, self.paths)
 
 
 if __name__ == "__main__":

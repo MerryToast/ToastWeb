@@ -2,6 +2,11 @@
 
 ## 0.3.2 (unreleased)
 
+- Verify a trusted loopback TLS 1.3 / HTTPS HEAD 200 response after reload during install/reinstall before committing state; fix transaction rollback to start an inactive Nginx service (recreating RuntimeDirectory) before running `nginx -t`.
+- Stage releases and transaction backups in temporary `.staging-*` directories before atomic rename, record explicit `created_at_ns` timestamps for deterministic pruning, and separate `website` vs `monitor` backup retention pools so monitor toggles cannot evict full site backups.
+- Align `plan` defaults with readable existing site policies (while degrading cleanly on unprivileged `PermissionError` and rejecting domain/port mismatches).
+- Harden monitoring and diagnostics: fail closed in `monitor check` when `site.json` is missing, reset delivery deduplication when switching/clearing `--notify-command`, emit journal/syslog events before recording journal delivery, walk parent domains on NODATA/NXDOMAIN CAA responses, require complete `\r\n\r\n` HTTP/1.1 probe headers, and flag `enabled-runtime` renewal timers as non-persistent warnings.
+
 - Extend read-only doctor with text/JSON output and distinct error/unknown exits, effective service policies, owned loopback listener inspection, bounded log summaries, certificate expiry and served/disk leaf matching, TLS/h2 plus separate HTTP/1.1 HEAD probes.
 - Add explicitly requested CAA inheritance and DNSSEC AD-evidence checks through a fixed HTTPS resolver; no redirects, DNS mutation, API tokens or mandatory DNS policy.
 - Add a default-off monitor enable/disable/status/check interface, independent oneshot/timer, configurable sampling/thresholds, certificate warnings, deduplicated failure/recovery events and throttled delivery retries.

@@ -1,5 +1,11 @@
 # 验证记录
 
+## 0.3.2：审查发现分模块修复（本地验证，待 CI 验收）
+
+- 针对两轮静态审查的 12 项发现完成分模块修复（安装验活与事务回滚顺序、暂存目录原子化与独立备份配额、`plan` 重装一致性、`monitor check` 缺失状态与渠道切换去重/syslog 投递、父域 CAA 回溯、`HTTP/1.1` 完整响应头与 `enabled-runtime` 警告）。
+- 本地 Windows / Python 3.12.8 运行 `python -m unittest discover -s tests -v`：**230 项中 193 项通过、37 项按平台条件跳过**（新增 15 项跨平台回归均在 Windows 实际执行通过；跳过项为既有 POSIX 事务 9 项、Linux Nginx 集成 24 项、systemd 3 项、APT 解析 1 项，均不计为通过）。
+- 本地 Ruff `check` 与 `format --check`、Python `compileall`、Node `--check tools/capture_preview.mjs`、Git Bash `bash -n install.sh`、只读 `plan` 与 `git diff --check` 均已通过；**未运行 GitHub Ubuntu CI、ShellCheck、真实 systemd/Nginx/syslog、CA 或生产验收**。
+
 ## 0.3.2：GitHub 提交与 Ubuntu 24.04 CI
 
 - 两批功能提交 `6573eac`，后续仅测试/文档修正 `ebf95a6`、`74cfbc7`；没有修改已提交的运行时代码来迎合测试，也没有删用例或新增跳过。

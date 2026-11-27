@@ -44,6 +44,8 @@ class HealthIntegrationTests(unittest.TestCase):
         self.runner = mock.patch.object(tw, "run", side_effect=self.fake_run).start()
         self.collect = mock.patch.object(tw, "collect_diagnostics", side_effect=lambda *a, **k: self.report()).start()
         self.delivery = mock.patch.object(tw, "deliver_health_event", return_value=True).start()
+        self.syslog_patch = mock.patch.object(tw, "emit_syslog_event", return_value=True)
+        self.syslog = self.syslog_patch.start()
         self.output = io.StringIO()
         redirect = contextlib.redirect_stdout(self.output)
         redirect.__enter__()
@@ -333,6 +335,83 @@ class HealthIntegrationTests(unittest.TestCase):
             metadata.st_mode |= stat.S_IWGRP
             with self.assertRaises(tw.ToastError):
                 tw.validate_notifier(self.paths, "/etc/notify")
+
+    def test_missing_site_state_raises_error_instead_of_disabled(self) -> None:
+        self.paths.state.unlink()
+        with self.assertRaisesRegex(tw.ToastError, "not installed"):
+            self.check()
+        self.collect.assert_not_called()
+
+    def test_channel_change_resets_delivery_dedup_and_rolls_back_on_failure(self) -> None:
+        self.collect.side_effect = lambda *a, **k: self.report("error")
+        self.check()
+        self.check()
+        before_state = tw.read_json(self.paths.health_state)
+        self.assertIsNotNone(before_state["alerted_signature"])
+
+        notifier = "/etc/toastweb/notify.sh"
+        with mock.patch.object(tw, "validate_notifier", return_value=self.paths.at(notifier)):
+            tw.set_monitor(
+                tw.parser().parse_args(["monitor", "enable", "--notify-command", notifier]),
+                self.paths,
+            )
+        after_enable = tw.read_json(self.paths.health_state)
+        self.assertIsNone(after_enable["alerted_signature"])
+        self.assertEqual(after_enable["consecutive_failures"], 2)
+
+        self.check()
+        self.assertEqual(self.delivery.call_count, 2)
+        self.assertIsNotNone(tw.read_json(self.paths.health_state)["alerted_signature"])
+
+        # Same notifier keeps dedup intact.
+        with mock.patch.object(tw, "validate_notifier", return_value=self.paths.at(notifier)):
+            tw.set_monitor(tw.parser().parse_args(["monitor", "enable", "--interval", "180"]), self.paths)
+        self.assertIsNotNone(tw.read_json(self.paths.health_state)["alerted_signature"])
+
+        # Clear notifier resets dedup; failed transaction restores health_state.
+        def fail_enable(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if args == ["systemctl", "enable", "--now", tw.HEALTH_TIMER]:
+                raise tw.ToastError("simulated enable failure")
+            return self.fake_run(args, **kwargs)
+
+        preserved = self.paths.health_state.read_bytes()
+        self.runner.side_effect = fail_enable
+        with self.assertRaises(tw.ToastError):
+            tw.set_monitor(tw.parser().parse_args(["monitor", "enable", "--clear-notifier"]), self.paths)
+        self.assertEqual(self.paths.health_state.read_bytes(), preserved)
+
+    def test_manual_journal_delivery_uses_syslog_and_stdout_error_keeps_event_pending(self) -> None:
+        fake_syslog = mock.Mock(LOG_INFO=6, LOG_WARNING=4, LOG_PID=1, LOG_DAEMON=24)
+        with mock.patch.object(tw, "import_module", return_value=fake_syslog):
+            self.syslog_patch.stop()
+            self.assertTrue(
+                REAL_DELIVER(self.paths, {"notify_command": None}, {"kind": "failure"}, stdout_journal=False)
+            )
+        fake_syslog.openlog.assert_called_once()
+        fake_syslog.syslog.assert_called_once()
+        fake_syslog.closelog.assert_called_once()
+
+        with (
+            mock.patch.dict(os.environ, {"JOURNAL_STREAM": "11:22"}, clear=False),
+            mock.patch.object(tw.sys.stdout, "fileno", return_value=1, create=True),
+            mock.patch.object(tw.os, "fstat", return_value=SimpleNamespace(st_dev=11, st_ino=22)),
+        ):
+            self.assertTrue(tw._stdout_is_journal())
+        with mock.patch.dict(os.environ, {"JOURNAL_STREAM": "11:22"}, clear=False):
+            self.assertFalse(tw._stdout_is_journal())
+
+        self.state["monitor"]["failure_threshold"] = 1
+        self.save_state()
+        self.collect.side_effect = lambda *a, **k: self.report("error")
+        with (
+            mock.patch.object(tw, "_stdout_is_journal", return_value=True),
+            mock.patch("builtins.print", side_effect=OSError("broken journal pipe")),
+        ):
+            code = self.check()
+        self.assertEqual(code, 1)
+        saved = tw.read_json(self.paths.health_state)
+        self.assertFalse(saved["last_attempt_succeeded"])
+        self.assertIsNone(saved["alerted_signature"])
 
 
 REAL_DELIVER = tw.deliver_health_event

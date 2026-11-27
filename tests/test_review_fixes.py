@@ -252,6 +252,74 @@ class HistoryTests(unittest.TestCase):
         self.assertIn("publication succeeded", output.getvalue())
         self.assertEqual(tw.load_state(self.paths)["active_release"], self.identifier(8))
 
+    def test_release_with_ancient_source_mtime_keeps_creation_order(self) -> None:
+        source = self.paths.at("/ancient-site")
+        tw.write_atomic(source / "index.html", "fresh build from old mtime dir")
+        ancient_ns = 946_684_800 * 10**9  # 2000-01-01T00:00:00Z
+        os.utime(source / "index.html", ns=(ancient_ns, ancient_ns))
+        os.utime(source, ns=(ancient_ns, ancient_ns))
+
+        newest = tw.create_release(self.paths, source, "Title", "Desc", "docs.example.org", builtin=False)
+        os.utime(self.paths.releases / newest, ns=(ancient_ns, ancient_ns))
+        self.state["previous_release"] = self.identifier(8)
+        self.state["active_release"] = newest
+        self.save_state()
+
+        plan = tw.prune_history(self.paths, 1, 1)
+        self.assertNotIn(newest, plan["remove_releases"])
+        self.assertIn(self.identifier(6), plan["remove_releases"])
+
+    def test_monitor_backups_do_not_evict_website_backups(self) -> None:
+        website_backup = self.backup(1, [self.identifier(3)])
+        tw.write_atomic(
+            website_backup / "manifest.json",
+            json.dumps(
+                {
+                    "managed_by": tw.OWNER,
+                    "scope": "website",
+                    "created_at_ns": 100,
+                    "release_refs": [self.identifier(3)],
+                }
+            ),
+            0o600,
+        )
+        monitor_backups: list[Path] = []
+        for idx in range(2, 5):
+            directory = self.backup(idx, [])
+            tw.write_atomic(
+                directory / "manifest.json",
+                json.dumps(
+                    {
+                        "managed_by": tw.OWNER,
+                        "scope": "monitor",
+                        "created_at_ns": idx * 100,
+                        "release_refs": [],
+                    }
+                ),
+                0o600,
+            )
+            monitor_backups.append(directory)
+
+        result = tw.prune_history(self.paths, 1, 1, apply=True)
+        self.assertTrue(website_backup.exists())
+        self.assertFalse(monitor_backups[0].exists())
+        self.assertFalse(monitor_backups[1].exists())
+        self.assertTrue(monitor_backups[2].exists())
+        self.assertIn(self.identifier(3), result["protected_releases"])
+
+    def test_invalid_backup_scope_or_timestamp_fails_closed(self) -> None:
+        directory = self.backup(1, [])
+        for bad in (
+            {"managed_by": tw.OWNER, "scope": "other", "release_refs": []},
+            {"managed_by": tw.OWNER, "scope": "website", "created_at_ns": "bad", "release_refs": []},
+            {"managed_by": tw.OWNER, "scope": "website", "created_at_ns": True, "release_refs": []},
+            {"managed_by": tw.OWNER, "scope": "website", "created_at_ns": -1, "release_refs": []},
+        ):
+            with self.subTest(bad=bad):
+                tw.write_atomic(directory / "manifest.json", json.dumps(bad), 0o600)
+                with self.assertRaises(tw.ToastError):
+                    tw.prune_history(self.paths, 1, 1, apply=True)
+
 
 class RedirectPolicyTests(unittest.TestCase):
     def setUp(self) -> None:

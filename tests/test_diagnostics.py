@@ -590,3 +590,104 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(diagnostics._duration_usec("0"), 0)
         self.assertEqual(diagnostics._duration_usec("infinity"), 0)
         self.assertIsNone(diagnostics._duration_usec("not-a-duration"))
+
+    def test_caa_walks_parent_domains_on_nodata_and_nxdomain_and_handles_servfail(self) -> None:
+        def nodata_then_restrictive(name: str, record_type: str) -> dict[str, object]:
+            if record_type == "CAA":
+                if name == "docs.example.org":
+                    return {"Status": 0}
+                if name == "example.org":
+                    return {"Status": 0, "Answer": [{"type": 257, "data": '0 issue "otherca.example"'}]}
+            return {"Status": 0, "AD": False}
+
+        with mock.patch.object(diagnostics, "_fetch_dns_json", side_effect=nodata_then_restrictive):
+            report = self.build(dns_checks=True)
+        caa = self.check(report, "dns_caa")
+        self.assertEqual(caa["level"], "warning")
+        self.assertEqual(report["status"], "warning")
+
+        def nxdomain_then_letsencrypt(name: str, record_type: str) -> dict[str, object]:
+            if record_type == "CAA":
+                if name == "docs.example.org":
+                    return {"Status": 3}
+                if name == "example.org":
+                    return {"Status": 0, "Answer": [{"type": 257, "data": '0 issue "letsencrypt.org"'}]}
+            return {"Status": 0, "AD": True}
+
+        with mock.patch.object(diagnostics, "_fetch_dns_json", side_effect=nxdomain_then_letsencrypt):
+            report = self.build(dns_checks=True)
+        self.assertEqual(self.check(report, "dns_caa")["level"], "info")
+        self.assertEqual(self.check(report, "dns_caa")["message"], diagnostics.SAFE_CAA_MESSAGE)
+
+        def servfail(name: str, record_type: str) -> dict[str, object]:
+            if record_type == "CAA":
+                return {"Status": 2}
+            return {"Status": 0, "AD": False}
+
+        with mock.patch.object(diagnostics, "_fetch_dns_json", side_effect=servfail):
+            report = self.build(dns_checks=True)
+        self.assertEqual(self.check(report, "dns_caa")["level"], "unknown")
+
+    def test_http11_probe_requires_complete_header_terminator(self) -> None:
+        class FakeRaw:
+            def __enter__(self) -> FakeRaw:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class FakeTLS:
+            def __init__(self, chunks: list[bytes]) -> None:
+                self.pending = list(chunks)
+
+            def __enter__(self) -> FakeTLS:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def selected_alpn_protocol(self) -> str:
+                return "http/1.1"
+
+            def sendall(self, data: bytes) -> None:
+                return None
+
+            def recv(self, size: int) -> bytes:
+                return self.pending.pop(0) if self.pending else b""
+
+        self.http_patch.stop()
+        for chunks, expected_status in (
+            ([b"HTTP/1.1 200 OK\r\n", b""], None),
+            ([b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 8192], None),
+            ([b"HTTP/1.1 200 OK\r\n", b"Content-Length: 0\r\n\r\n"], 200),
+        ):
+            with self.subTest(expected_status=expected_status):
+                context = mock.Mock()
+                context.wrap_socket.return_value = FakeTLS(chunks)
+                with (
+                    mock.patch.object(diagnostics.socket, "create_connection", return_value=FakeRaw()),
+                    mock.patch.object(diagnostics.ssl, "create_default_context", return_value=context),
+                ):
+                    result = diagnostics._probe_http11(DOMAIN, PORT)
+                self.assertEqual(result, {"status": expected_status, "alpn": "http/1.1"})
+
+    def test_renewal_timer_distinguishes_enabled_runtime_from_persistent(self) -> None:
+        report = self.build(runner=FakeRunner(timer_output="ActiveState=active\nUnitFileState=enabled-runtime"))
+        timer = self.check(report, "renewal_timer")
+        self.assertEqual(timer["level"], "warning")
+        self.assertTrue(timer["critical"])
+        self.assertEqual(
+            timer["details"],
+            {"active": True, "unit_enabled": False, "persistent": False, "runtime_only": True},
+        )
+        self.assertEqual(report["status"], "warning")
+        self.assertEqual(diagnostics.report_exit_code(report), 0)
+
+        for state in (
+            "ActiveState=inactive\nUnitFileState=enabled-runtime",
+            "ActiveState=active\nUnitFileState=disabled",
+        ):
+            with self.subTest(state=state):
+                report = self.build(runner=FakeRunner(timer_output=state))
+                self.assertEqual(self.check(report, "renewal_timer")["level"], "error")
+                self.assertEqual(diagnostics.report_exit_code(report), 1)

@@ -564,3 +564,14 @@ def record_delivery(
         state["alerted_signature"] = signature
 
     return state
+
+
+def reset_delivery_state(previous: dict[str, Any]) -> dict[str, Any]:
+    """Clear alert deduplication and retry throttling when the notification channel changes."""
+    state = _validate_state(previous)
+    state["alerted_signature"] = None
+    state["last_attempt_at"] = None
+    state["last_attempt_signature"] = None
+    state["last_attempt_kind"] = None
+    state["last_attempt_succeeded"] = None
+    return state

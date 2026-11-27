@@ -37,7 +37,7 @@ ACCESS_LOG_READ_LIMIT = 64 * 1024
 ACCESS_LOG_LINE_LIMIT = 100
 DNS_RESPONSE_LIMIT = 64 * 1024
 CAA_LOOKUP_LIMIT = 8
-ENABLED_UNIT_STATES = {"enabled", "enabled-runtime", "static", "indirect"}
+PERSISTENT_UNIT_STATES = {"enabled", "static", "indirect"}
 PEM_CERTIFICATE = re.compile(
     rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
     re.DOTALL,
@@ -270,6 +270,8 @@ def _probe_http11(domain: str, port: int) -> dict[str, Any]:
                 response += chunk
                 if b"\r\n\r\n" in response:
                     break
+    if b"\r\n\r\n" not in response:
+        return {"status": None, "alpn": alpn}
     first_line = response.split(b"\r\n", 1)[0]
     match = re.fullmatch(rb"HTTP/(?:1\.[01]) ([0-9]{3})(?: .*)?", first_line)
     status = int(match.group(1)) if match else None
@@ -337,11 +339,13 @@ def _caa_answers(domain: str) -> tuple[str, list[str], int]:
         except Exception:
             return "unknown", [], queries
         status = data.get("Status")
+        if status == 3:
+            continue
         if status not in {None, 0}:
             return "unknown", [], queries
         answers = data.get("Answer")
         if answers is None:
-            return "none", [], queries
+            continue
         if not isinstance(answers, list):
             return "unknown", [], queries
         records: list[str] = []
@@ -653,21 +657,36 @@ def _check_renewal_timer(
         return
     timer_active = timer_properties.get("ActiveState") == "active"
     timer_state = timer_properties.get("UnitFileState")
-    if timer_active and timer_state in ENABLED_UNIT_STATES:
+    persistent = timer_state in PERSISTENT_UNIT_STATES
+    runtime_only = timer_state == "enabled-runtime"
+    if timer_active and persistent:
         add(
             "renewal_timer",
             "ok",
             "Renewal timer is active and enabled.",
             True,
-            {"unit_enabled": True},
+            {"active": True, "unit_enabled": True, "persistent": True},
+        )
+    elif timer_active and runtime_only:
+        add(
+            "renewal_timer",
+            "warning",
+            "Renewal timer is active only for the current boot (enabled-runtime) and will not persist across reboots.",
+            True,
+            {"active": True, "unit_enabled": False, "persistent": False, "runtime_only": True},
         )
     else:
         add(
             "renewal_timer",
             "error",
-            "Renewal timer is not both active and enabled.",
+            "Renewal timer is not both active and persistently enabled.",
             True,
-            {"active": timer_active, "unit_enabled": timer_state in ENABLED_UNIT_STATES},
+            {
+                "active": timer_active,
+                "unit_enabled": persistent,
+                "persistent": persistent,
+                "runtime_only": runtime_only,
+            },
         )
 
 

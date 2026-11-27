@@ -465,6 +465,7 @@ class PackageInstallTests(PackageFixture):
             "http_probe",
             "install_bundle",
             "activate_release",
+            "verify_backend_ready",
             "post_success_cleanup",
         ):
             mock.patch.object(tw, name).start()

@@ -585,6 +585,8 @@ def assert_owned(paths: Paths) -> None:
             load_state(paths)
         elif MARKER not in path.read_text(encoding="utf-8")[:500]:
             raise ToastError(f"Refusing to replace a file not owned by ToastWeb: {path}")
+    if paths.health_state.is_symlink():
+        raise ToastError(f"Refusing a symlink at a managed file: {paths.health_state}")
     if paths.current.exists() and not paths.current.is_symlink():
         raise ToastError("The current site path already exists and is not a ToastWeb release symlink.")
     if paths.current.is_symlink() and not paths.current.resolve().is_relative_to(paths.releases.resolve()):
@@ -625,31 +627,45 @@ def create_release(paths: Paths, source: Path, title: str, description: str, dom
         raise ToastError("Hidden files/directories are not accepted in public site content.")
     release = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
     destination = paths.releases / release
+    staging = paths.releases / (".staging-" + release)
     prepare_public_paths(paths)
-    shutil.copytree(source, destination)
-    substitutions = {
-        "{{SITE_TITLE}}": html.escape(title, quote=True),
-        "{{SITE_DESCRIPTION}}": html.escape(description, quote=True),
-        "{{DOMAIN}}": html.escape(domain, quote=True),
-        "{{YEAR}}": str(dt.datetime.now(dt.timezone.utc).year),
-        "{{BUILD_DATE}}": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "{{VERSION}}": VERSION,
-    }
-    for path in destination.rglob("*"):
-        path.chmod(0o755 if path.is_dir() else 0o644)
-        if builtin and path.suffix in {".html", ".xml", ".txt"}:
-            text = path.read_text(encoding="utf-8")
-            for key, value in substitutions.items():
-                text = text.replace(key, value)
-            path.write_text(text, encoding="utf-8", newline="\n")
-    destination.chmod(0o755)
     if paths.release_records.is_symlink():
         raise ToastError("Release registry must not be a symlink.")
-    paths.release_records.mkdir(parents=True, exist_ok=True)
-    paths.release_records.chmod(0o700)
-    write_atomic(
-        paths.release_records / (release + ".json"), json.dumps({"managed_by": OWNER, "release": release}) + "\n", 0o600
-    )
+    registered = False
+    try:
+        shutil.copytree(source, staging)
+        substitutions = {
+            "{{SITE_TITLE}}": html.escape(title, quote=True),
+            "{{SITE_DESCRIPTION}}": html.escape(description, quote=True),
+            "{{DOMAIN}}": html.escape(domain, quote=True),
+            "{{YEAR}}": str(dt.datetime.now(dt.timezone.utc).year),
+            "{{BUILD_DATE}}": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "{{VERSION}}": VERSION,
+        }
+        for path in staging.rglob("*"):
+            path.chmod(0o755 if path.is_dir() else 0o644)
+            if builtin and path.suffix in {".html", ".xml", ".txt"}:
+                text = path.read_text(encoding="utf-8")
+                for key, value in substitutions.items():
+                    text = text.replace(key, value)
+                path.write_text(text, encoding="utf-8", newline="\n")
+        staging.chmod(0o755)
+        created_ns = time.time_ns()
+        os.utime(staging, None)
+        paths.release_records.mkdir(parents=True, exist_ok=True)
+        paths.release_records.chmod(0o700)
+        os.replace(staging, destination)
+        write_atomic(
+            paths.release_records / (release + ".json"),
+            json.dumps({"managed_by": OWNER, "release": release, "created_at_ns": created_ns}) + "\n",
+            0o600,
+        )
+        registered = True
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        if not registered and not destination.is_symlink():
+            shutil.rmtree(destination, ignore_errors=True)
+        raise
     return release
 
 
@@ -691,10 +707,10 @@ class Transaction:
     def __enter__(self) -> Transaction:
         if self.paths.backups.is_symlink():
             raise ToastError("Backup root must not be a symlink.")
+        if self.backup.exists() or self.backup.is_symlink():
+            raise ToastError("Backup destination already exists.")
         self.paths.backups.mkdir(parents=True, exist_ok=True)
         self.paths.backups.chmod(0o700)
-        self.backup.mkdir(mode=0o700)
-        self.backup.chmod(0o700)
         if self.manage_website:
             self.was_active = run(["systemctl", "is-active", "--quiet", SERVICE], check=False).returncode == 0
             self.was_enabled = run(["systemctl", "is-enabled", "--quiet", SERVICE], check=False).returncode == 0
@@ -716,21 +732,51 @@ class Transaction:
                 self.paths.state,
                 self.paths.health_unit,
                 self.paths.health_timer,
+                self.paths.health_state,
             ]
         )
-        for number, path in enumerate(managed):
-            saved = self.backup / str(number) if path.exists() else None
-            if saved:
-                shutil.copy2(path, saved)
-            self.files.append((path, saved))
-        if self.had_app:
-            shutil.copytree(self.paths.app, self.backup / "app")
-        refs = release_references(read_json(self.paths.state)) if self.paths.state.exists() else set()
-        if self.old_link is not None:
-            refs.add(self.paths.current.resolve().name)
-        write_atomic(
-            self.backup / "manifest.json", json.dumps({"managed_by": OWNER, "release_refs": sorted(refs)}) + "\n", 0o600
-        )
+        staging = self.paths.backups / (".staging-" + self.backup.name)
+        staged_names: list[tuple[Path, str | None]] = []
+        try:
+            staging.mkdir(mode=0o700)
+            staging.chmod(0o700)
+            for number, path in enumerate(managed):
+                if path.is_symlink():
+                    raise ToastError(f"Refusing a symlink at a managed file: {path}")
+                name = str(number) if path.exists() else None
+                if name is not None:
+                    shutil.copy2(path, staging / name)
+                staged_names.append((path, name))
+            if self.had_app:
+                if self.paths.app.is_symlink():
+                    raise ToastError(f"Refusing a symlink at a managed directory: {self.paths.app}")
+                shutil.copytree(self.paths.app, staging / "app")
+            refs = release_references(read_json(self.paths.state)) if self.paths.state.exists() else set()
+            if self.old_link is not None:
+                refs.add(self.paths.current.resolve().name)
+            created_ns = time.time_ns()
+            scope = "website" if self.manage_website else "monitor"
+            write_atomic(
+                staging / "manifest.json",
+                json.dumps(
+                    {
+                        "managed_by": OWNER,
+                        "scope": scope,
+                        "created_at_ns": created_ns,
+                        "release_refs": sorted(refs),
+                    }
+                )
+                + "\n",
+                0o600,
+            )
+            os.utime(staging, None)
+            staging.chmod(0o700)
+            os.replace(staging, self.backup)
+            self.backup.chmod(0o700)
+            self.files = [(path, (self.backup / name) if name else None) for path, name in staged_names]
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> Literal[False]:
@@ -770,9 +816,13 @@ class Transaction:
                     shutil.copytree(self.backup / "app", self.paths.app)
             run(["systemctl", "daemon-reload"], check=False)
             if self.manage_website and self.was_active:
-                run(["/usr/sbin/nginx", "-t", "-c", str(self.paths.config)])
                 active = run(["systemctl", "is-active", "--quiet", SERVICE], check=False).returncode == 0
-                run(["systemctl", "reload" if active else "start", SERVICE])
+                if active:
+                    run(["/usr/sbin/nginx", "-t", "-c", str(self.paths.config)])
+                    run(["systemctl", "reload", SERVICE])
+                else:
+                    run(["systemctl", "start", SERVICE])
+                    run(["/usr/sbin/nginx", "-t", "-c", str(self.paths.config)])
             if self.manage_website:
                 if self.was_enabled:
                     run(["systemctl", "enable", SERVICE], check=False)
@@ -853,6 +903,22 @@ def backup_references(directory: Path, marker: dict[str, Any] | None) -> set[str
     return release_references(legacy) if legacy else set()
 
 
+def _record_timestamp_ns(directory: Path, marker: dict[str, Any]) -> int:
+    if "created_at_ns" not in marker or marker["created_at_ns"] is None:
+        return directory.stat().st_mtime_ns
+    value = marker["created_at_ns"]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ToastError("Invalid history timestamp; refusing cleanup.")
+    return value
+
+
+def _backup_scope(marker: dict[str, Any]) -> str:
+    scope = marker.get("scope", "website")
+    if scope not in {"website", "monitor"}:
+        raise ToastError("Invalid backup scope; refusing cleanup.")
+    return str(scope)
+
+
 def prune_history(
     paths: Paths, keep_releases: int = 5, keep_backups: int = 5, *, apply: bool = False
 ) -> dict[str, Any]:
@@ -866,14 +932,34 @@ def prune_history(
         raise ToastError("No installation state; refusing cleanup.")
     releases = history_directories(paths.releases)
     backups = history_directories(paths.backups)
-    owned_releases = registered_releases(paths, releases)
+    release_markers: dict[str, dict[str, Any]] = {}
+    for directory in releases:
+        marker = checked_marker(paths.release_records / (directory.name + ".json"))
+        if marker:
+            if marker.get("release") != directory.name:
+                raise ToastError("Release registry mismatch; refusing cleanup.")
+            release_markers[directory.name] = marker
+    owned_releases = sorted(
+        (p for p in releases if p.name in release_markers),
+        key=lambda p: (_record_timestamp_ns(p, release_markers[p.name]), p.name),
+        reverse=True,
+    )
     manifests: dict[str, dict[str, Any]] = {}
     for directory in backups:
         marker = checked_marker(directory / "manifest.json")
         if marker:
             manifests[directory.name] = marker
-    registered_backups = [p for p in backups if p.name in manifests]
-    retained_backups = {p.name for p in registered_backups[:keep_backups]}
+    scopes = {name: _backup_scope(marker) for name, marker in manifests.items()}
+    registered_backups = sorted(
+        (p for p in backups if p.name in manifests),
+        key=lambda p: (_record_timestamp_ns(p, manifests[p.name]), p.name),
+        reverse=True,
+    )
+    website_backups = [p for p in registered_backups if scopes[p.name] == "website"]
+    monitor_backups = [p for p in registered_backups if scopes[p.name] == "monitor"]
+    retained_backups = {p.name for p in website_backups[:keep_backups]} | {
+        p.name for p in monitor_backups[:keep_backups]
+    }
     retained_backups.update(p.name for p in backups if p.name not in manifests)
     protected = release_references(state)
     if paths.current.is_symlink():
@@ -1191,6 +1277,18 @@ def verify_package_backend(state: dict[str, Any]) -> None:
         raise ToastError(f"Post-update backend HTTPS verification failed ({type(exc).__name__}).") from exc
 
 
+def verify_backend_ready(state: dict[str, Any], *, attempts: int = 3) -> None:
+    """Retry the trusted loopback HTTPS HEAD probe across short reload/restart windows."""
+    for attempt in range(attempts):
+        try:
+            verify_package_backend(state)
+            return
+        except ToastError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(1)
+
+
 def restart_package_service(paths: Paths, state: dict[str, Any], before: tuple[str, int, str]) -> None:
     if package_manager_busy(paths):
         raise ToastError(
@@ -1205,14 +1303,7 @@ def restart_package_service(paths: Paths, state: dict[str, Any], before: tuple[s
     after = package_service_state()
     if after[0] != "active" or after[1] <= 1 or after[1] == before[1]:
         raise ToastError("ToastWeb did not become active with a new master; inspect its journal. No forced start.")
-    for attempt in range(3):
-        try:
-            verify_package_backend(state)
-            break
-        except ToastError:
-            if attempt == 2:
-                raise
-            time.sleep(1)
+    verify_backend_ready(state)
     if package_manager_busy(paths):
         raise ToastError("Another package operation started during refresh; retry after it finishes.")
     if package_restart_needed():
@@ -1466,6 +1557,7 @@ def install(args: argparse.Namespace, paths: Paths) -> None:
             run(["systemctl", "daemon-reload"])
             run(["/usr/sbin/nginx", "-t", "-c", str(paths.config)])
             run(["systemctl", "reload", SERVICE])
+            verify_backend_ready({"domain": domain, "port": port})
             run(["systemctl", "enable", "--now", RENEW_TIMER])
             state = {
                 "managed_by": OWNER,
@@ -1672,6 +1764,7 @@ def set_monitor(args: argparse.Namespace, paths: Paths) -> None:
         state = load_state(paths)
         if not state:
             raise ToastError("ToastWeb is not installed.")
+        old_notify = state["monitor"]["notify_command"]
         settings = dict(state["monitor"])
         settings["enabled"] = args.monitor_action == "enable"
         for option, key in (
@@ -1694,6 +1787,14 @@ def set_monitor(args: argparse.Namespace, paths: Paths) -> None:
             run(["systemctl", "stop", HEALTH_SERVICE], check=transaction.health_was_active)
             if not settings["enabled"]:
                 run(["systemctl", "disable", HEALTH_TIMER], check=transaction.health_timer_was_enabled)
+            if old_notify != settings["notify_command"] and (
+                paths.health_state.exists() or paths.health_state.is_symlink()
+            ):
+                with health_lock(paths):
+                    if paths.health_state.is_symlink():
+                        raise ToastError("Refusing a symlink at the monitor state.")
+                    reset = import_module("toastweb_monitor").reset_delivery_state(read_json(paths.health_state))
+                    write_atomic(paths.health_state, json.dumps(reset, ensure_ascii=False, indent=2) + "\n", 0o600)
             configure_health_files(paths, settings, runtime_stopped=True)
             state["monitor"] = settings
             state["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -1728,10 +1829,40 @@ def health_lock(paths: Paths) -> Iterator[None]:
         yield
 
 
-def deliver_health_event(paths: Paths, settings: dict[str, Any], event: dict[str, Any]) -> bool:
+def _stdout_is_journal() -> bool:
+    stream = os.environ.get("JOURNAL_STREAM", "")
+    if ":" not in stream:
+        return False
+    device_text, inode_text = stream.split(":", 1)
+    try:
+        expected = (int(device_text), int(inode_text))
+        stat_result = os.fstat(sys.stdout.fileno())
+    except (AttributeError, OSError, ValueError):
+        return False
+    return (stat_result.st_dev, stat_result.st_ino) == expected
+
+
+def emit_syslog_event(event: dict[str, Any]) -> bool:
+    try:
+        syslog_mod: Any = import_module("syslog")
+        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        priority = syslog_mod.LOG_INFO if event.get("kind") == "recovery" else syslog_mod.LOG_WARNING
+        syslog_mod.openlog("toastweb-health", syslog_mod.LOG_PID, syslog_mod.LOG_DAEMON)
+        try:
+            syslog_mod.syslog(priority, payload)
+        finally:
+            syslog_mod.closelog()
+        return True
+    except (ImportError, OSError, ValueError):
+        return False
+
+
+def deliver_health_event(
+    paths: Paths, settings: dict[str, Any], event: dict[str, Any], *, stdout_journal: bool = True
+) -> bool:
     command = settings["notify_command"]
     if not command:
-        return True  # The event is emitted in the structured journal/CLI result below.
+        return True if stdout_journal else emit_syslog_event(event)
     try:
         target = validate_notifier(paths, command)  # Revalidate at every delivery, not only configuration.
         result = subprocess.run(
@@ -1753,14 +1884,18 @@ def deliver_health_event(paths: Paths, settings: dict[str, Any], event: dict[str
 def monitor_check(paths: Paths, *, json_output: bool = False) -> int:
     require_host(paths)
     state = load_state(paths)
-    if not state or not state["monitor"]["enabled"]:
+    if not state:
+        raise ToastError("ToastWeb is not installed.")
+    if not state["monitor"]["enabled"]:
         print(json.dumps({"enabled": False, "status": "disabled"}))
         return 0
     monitoring = import_module("toastweb_monitor")
     diagnostics = import_module("toastweb_diagnostics")
     with health_lock(paths):
         state = load_state(paths)
-        if not state or not state["monitor"]["enabled"]:
+        if not state:
+            raise ToastError("ToastWeb is not installed.")
+        if not state["monitor"]["enabled"]:
             print(json.dumps({"enabled": False, "status": "disabled"}))
             return 0
         assert_owned(paths)
@@ -1771,25 +1906,36 @@ def monitor_check(paths: Paths, *, json_output: bool = False) -> int:
         now = time.time()
         current, event = monitoring.advance(previous, report, state["monitor"], now=now)
         write_atomic(paths.health_state, json.dumps(current, ensure_ascii=False, indent=2) + "\n", 0o600)
+        on_journal = _stdout_is_journal()
+        command_configured = bool(state["monitor"]["notify_command"])
         delivered: bool | None = None
         if event:
-            delivered = deliver_health_event(paths, state["monitor"], event)
-            current = monitoring.record_delivery(current, event, success=delivered, now=now)
-            write_atomic(paths.health_state, json.dumps(current, ensure_ascii=False, indent=2) + "\n", 0o600)
+            delivered = deliver_health_event(paths, state["monitor"], event, stdout_journal=on_journal)
         report["monitor"] = {
             "enabled": True,
             "event": event,
             "delivered": delivered,
-            "channel": "command" if state["monitor"]["notify_command"] else "journal",
+            "channel": "command" if command_configured else "journal",
             "consecutive_failures": current["consecutive_failures"],
             "failure_threshold": state["monitor"]["failure_threshold"],
         }
-        print(
+        rendered = (
             json.dumps(report, ensure_ascii=False, indent=2)
             if json_output
             else diagnostics.format_report(report) + "\nMonitor: " + json.dumps(report["monitor"], ensure_ascii=False)
         )
-        return 1 if delivered is False else diagnostics.report_exit_code(report)
+        output_failed = False
+        try:
+            print(rendered, flush=True)
+        except OSError:
+            output_failed = True
+            if event and not command_configured and on_journal:
+                delivered = False
+        if event:
+            assert delivered is not None
+            current = monitoring.record_delivery(current, event, success=delivered, now=now)
+            write_atomic(paths.health_state, json.dumps(current, ensure_ascii=False, indent=2) + "\n", 0o600)
+        return 1 if output_failed or delivered is False else diagnostics.report_exit_code(report)
 
 
 def monitor_status(paths: Paths) -> None:
@@ -1928,6 +2074,70 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def load_plan_state(paths: Paths) -> dict[str, Any] | None:
+    try:
+        return load_state(paths)
+    except PermissionError:
+        return None
+    except ToastError as exc:
+        if isinstance(exc.__cause__, PermissionError):
+            return None
+        raise
+
+
+def build_plan(args: argparse.Namespace, paths: Paths) -> dict[str, Any]:
+    old = load_plan_state(paths)
+    if old and (old["domain"] != args.domain or old["port"] != args.port):
+        raise ToastError(
+            "V1 manages one site. Domain/port migration requires an explicit manual plan; existing service was not changed."
+        )
+    _, theme = select_content(args.domain, args.theme, args.content_dir, old)
+    title, description = site_metadata(args.title, args.description, theme, old)
+    policy = old or {}
+    connections = validate_connections(
+        args.worker_connections if args.worker_connections is not None else policy.get("worker_connections", 512)
+    )
+    keep_releases = validate_keep(
+        args.keep_releases if args.keep_releases is not None else policy.get("keep_releases", 5)
+    )
+    keep_backups = validate_keep(args.keep_backups if args.keep_backups is not None else policy.get("keep_backups", 5))
+    package_restart = (
+        args.package_upgrade_restart
+        if args.package_upgrade_restart is not None
+        else policy.get("package_upgrade_restart", False)
+    )
+    monitor = import_module("toastweb_monitor").normalize_monitor(policy.get("monitor", {}))
+    return {
+        "version": VERSION,
+        "domain": args.domain,
+        "theme": theme,
+        "title": title,
+        "description": description,
+        "theme_policy": "auto preserves the existing theme on reinstall",
+        "https_backend": f"127.0.0.1:{args.port}",
+        "http_validation_port": 80,
+        "certificate_method": "HTTP-01 webroot",
+        "worker_connections": connections,
+        "file_descriptor_limit": file_limit(connections),
+        "http_redirect": bool(policy.get("http_redirect", False)),
+        "package_upgrade_restart": bool(package_restart),
+        "package_restart_policy": "default off; reinstall preserves the existing policy unless explicit",
+        "monitor_enabled": bool(monitor["enabled"]),
+        "monitor_policy": "default off; existing monitoring settings are preserved on reinstall",
+        "keep_releases": keep_releases,
+        "keep_backups": keep_backups,
+        "service": SERVICE,
+        "changes": [
+            "APT dependencies",
+            "ToastWeb-owned files/service",
+            "ToastWeb certificate",
+            "ToastWeb renewal timer",
+        ],
+        "never_changes": ["DNS", "Xray/x-ui", "subscriptions", "firewall", "kernel parameters"],
+        "executed": False,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     paths = Paths()
@@ -1951,45 +2161,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.description is not None:
                 validate_text(args.description)
         if args.command == "plan":
-            _, theme = select_content(args.domain, args.theme, args.content_dir)
-            title, description = site_metadata(args.title, args.description, theme)
-            print(
-                json.dumps(
-                    {
-                        "version": VERSION,
-                        "domain": args.domain,
-                        "theme": theme,
-                        "title": title,
-                        "description": description,
-                        "theme_policy": "auto preserves the existing theme on reinstall",
-                        "https_backend": f"127.0.0.1:{args.port}",
-                        "http_validation_port": 80,
-                        "certificate_method": "HTTP-01 webroot",
-                        "worker_connections": args.worker_connections if args.worker_connections is not None else 512,
-                        "file_descriptor_limit": file_limit(
-                            args.worker_connections if args.worker_connections is not None else 512
-                        ),
-                        "http_redirect": False,
-                        "package_upgrade_restart": bool(args.package_upgrade_restart),
-                        "package_restart_policy": "default off; reinstall preserves the existing policy unless explicit",
-                        "monitor_enabled": False,
-                        "monitor_policy": "default off; existing monitoring settings are preserved on reinstall",
-                        "keep_releases": args.keep_releases if args.keep_releases is not None else 5,
-                        "keep_backups": args.keep_backups if args.keep_backups is not None else 5,
-                        "service": SERVICE,
-                        "changes": [
-                            "APT dependencies",
-                            "ToastWeb-owned files/service",
-                            "ToastWeb certificate",
-                            "ToastWeb renewal timer",
-                        ],
-                        "never_changes": ["DNS", "Xray/x-ui", "subscriptions", "firewall", "kernel parameters"],
-                        "executed": False,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+            print(json.dumps(build_plan(args, paths), ensure_ascii=False, indent=2))
         elif args.command == "install":
             install(args, paths)
         elif args.command in {"update", "rollback"}:

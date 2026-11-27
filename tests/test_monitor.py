@@ -489,6 +489,38 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(next_event)
         self.assertEqual(next_state["alerted_signature"], state["alerted_signature"])
 
+    def test_reset_delivery_state_clears_dedup_and_allows_immediate_realert(self) -> None:
+        config = settings(enabled=True, failure_threshold=2)
+        state, _ = tm.advance(None, report(check("tls", "error"), status="error"), config, now=1000.0)
+        state, event = tm.advance(
+            state, report(check("tls", "error"), status="error", checked_at=1005.0), config, now=1005.0
+        )
+        assert event is not None
+        delivered = tm.record_delivery(state, event, success=True, now=1006.0)
+        snapshot = json.dumps(delivered, sort_keys=True)
+
+        reset = tm.reset_delivery_state(delivered)
+        self.assertEqual(json.dumps(delivered, sort_keys=True), snapshot)
+        self.assertEqual(set(reset), STATE_KEYS)
+        self.assertEqual(reset["consecutive_failures"], 2)
+        self.assertEqual(reset["last_level"], "error")
+        self.assertEqual(reset["last_checked_at"], 1005.0)
+        self.assertIsNone(reset["alerted_signature"])
+        self.assertIsNone(reset["last_attempt_at"])
+        self.assertIsNone(reset["last_attempt_signature"])
+        self.assertIsNone(reset["last_attempt_kind"])
+        self.assertIsNone(reset["last_attempt_succeeded"])
+
+        next_state, re_alert = tm.advance(
+            reset, report(check("tls", "error"), status="error", checked_at=1010.0), config, now=1010.0
+        )
+        assert re_alert is not None
+        self.assertEqual(re_alert["kind"], "failure")
+        self.assertEqual(next_state["consecutive_failures"], 3)
+
+        with self.assertRaises(ValueError):
+            tm.reset_delivery_state({**delivered, "managed_by": "Other"})
+
 
 class StateValidationTests(unittest.TestCase):
     def good_state(self) -> dict[str, object]:
