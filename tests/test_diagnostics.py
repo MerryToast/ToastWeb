@@ -628,6 +628,17 @@ class DiagnosticsTests(unittest.TestCase):
             report = self.build(dns_checks=True)
         self.assertEqual(self.check(report, "dns_caa")["level"], "unknown")
 
+    def test_caa_reports_unknown_when_parent_walk_reaches_unqueried_labels(self) -> None:
+        limit = diagnostics.CAA_LOOKUP_LIMIT
+        for labels, expected in ((limit, "none"), (limit + 2, "unknown")):
+            domain = ".".join(["deep"] * (labels - 2) + ["example", "org"])
+            with (
+                self.subTest(labels=labels),
+                mock.patch.object(diagnostics, "_fetch_dns_json", return_value={"Status": 0}) as query,
+            ):
+                self.assertEqual(diagnostics._caa_answers(domain), (expected, [], limit))
+                self.assertEqual(query.call_count, limit)
+
     def test_http11_probe_requires_complete_header_terminator(self) -> None:
         class FakeRaw:
             def __enter__(self) -> FakeRaw:
@@ -653,13 +664,23 @@ class DiagnosticsTests(unittest.TestCase):
                 return None
 
             def recv(self, size: int) -> bytes:
-                return self.pending.pop(0) if self.pending else b""
+                if not self.pending:
+                    return b""
+                chunk = self.pending[0][:size]
+                self.pending[0] = self.pending[0][size:]
+                if not self.pending[0]:
+                    self.pending.pop(0)
+                return chunk
 
         self.http_patch.stop()
+        prefix = b"HTTP/1.1 200 OK\r\nX-Pad: "
+        terminator = b"\r\n\r\n"
+        full_size = b"a" * (diagnostics.HTTP_HEAD_LIMIT - len(prefix) - len(terminator))
         for chunks, expected_status in (
             ([b"HTTP/1.1 200 OK\r\n", b""], None),
-            ([b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 8192], None),
-            ([b"HTTP/1.1 200 OK\r\n", b"Content-Length: 0\r\n\r\n"], 200),
+            ([prefix + full_size + b"a" + terminator], None),
+            ([prefix + full_size + terminator], 200),
+            ([b"HTTP/1.1 200 OK\r\n", b"Content-Length: 0\r\n\r", b"\n"], 200),
         ):
             with self.subTest(expected_status=expected_status):
                 context = mock.Mock()

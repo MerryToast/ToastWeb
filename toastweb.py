@@ -477,9 +477,12 @@ def render_logrotate() -> str:
 
 
 def load_state(paths: Paths) -> dict[str, Any] | None:
-    if not paths.state.exists():
-        return None
-    state = read_json(paths.state)
+    try:
+        state = read_json(paths.state)
+    except ToastError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            return None
+        raise
     if state.get("managed_by") != OWNER:
         raise ToastError("Existing site.json is not owned by ToastWeb.")
     state["domain"] = normalize_domain(str(state.get("domain", "")))
@@ -614,6 +617,17 @@ def prepare_public_paths(paths: Paths) -> None:
         directory.chmod(0o755)
 
 
+def _unused_release_paths(paths: Paths) -> tuple[str, Path, Path]:
+    # Install and update hold the operation lock across ID selection and publication.
+    for _ in range(10):
+        release = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
+        destination = paths.releases / release
+        record = paths.release_records / (release + ".json")
+        if not any(path.exists() or path.is_symlink() for path in (destination, record)):
+            return release, destination, record
+    raise ToastError("Could not allocate an unused release identifier; existing releases were not changed.")
+
+
 def create_release(paths: Paths, source: Path, title: str, description: str, domain: str, *, builtin: bool) -> str:
     source = source.resolve()
     if not (source / "index.html").is_file():
@@ -625,15 +639,14 @@ def create_release(paths: Paths, source: Path, title: str, description: str, dom
         raise ToastError("Site content exceeds the 20,000-entry / 100 MiB safety limit.")
     if any(part.startswith(".") for p in entries for part in p.relative_to(source).parts):
         raise ToastError("Hidden files/directories are not accepted in public site content.")
-    release = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
-    destination = paths.releases / release
-    staging = paths.releases / (".staging-" + release)
     prepare_public_paths(paths)
     if paths.release_records.is_symlink():
         raise ToastError("Release registry must not be a symlink.")
-    registered = False
+    release, destination, record = _unused_release_paths(paths)
+    staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=paths.releases))
+    published = False
     try:
-        shutil.copytree(source, staging)
+        shutil.copytree(source, staging, dirs_exist_ok=True)
         substitutions = {
             "{{SITE_TITLE}}": html.escape(title, quote=True),
             "{{SITE_DESCRIPTION}}": html.escape(description, quote=True),
@@ -655,16 +668,14 @@ def create_release(paths: Paths, source: Path, title: str, description: str, dom
         paths.release_records.mkdir(parents=True, exist_ok=True)
         paths.release_records.chmod(0o700)
         os.replace(staging, destination)
+        published = True
         write_atomic(
-            paths.release_records / (release + ".json"),
+            record,
             json.dumps({"managed_by": OWNER, "release": release, "created_at_ns": created_ns}) + "\n",
             0o600,
         )
-        registered = True
     except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        if not registered and not destination.is_symlink():
-            shutil.rmtree(destination, ignore_errors=True)
+        shutil.rmtree(destination if published else staging, ignore_errors=True)
         raise
     return release
 
@@ -735,10 +746,9 @@ class Transaction:
                 self.paths.health_state,
             ]
         )
-        staging = self.paths.backups / (".staging-" + self.backup.name)
+        staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=self.paths.backups))
         staged_names: list[tuple[Path, str | None]] = []
         try:
-            staging.mkdir(mode=0o700)
             staging.chmod(0o700)
             for number, path in enumerate(managed):
                 if path.is_symlink():
@@ -912,9 +922,12 @@ def _record_timestamp_ns(directory: Path, marker: dict[str, Any]) -> int:
     return value
 
 
-def _backup_scope(marker: dict[str, Any]) -> str:
-    scope = marker.get("scope", "website")
-    if scope not in {"website", "monitor"}:
+def _backup_scope(marker: dict[str, Any]) -> str | None:
+    # Some older releases wrote identical manifests for both backup types.
+    if "scope" not in marker:
+        return None
+    scope = marker["scope"]
+    if scope not in ("website", "monitor"):
         raise ToastError("Invalid backup scope; refusing cleanup.")
     return str(scope)
 
@@ -960,6 +973,8 @@ def prune_history(
     retained_backups = {p.name for p in website_backups[:keep_backups]} | {
         p.name for p in monitor_backups[:keep_backups]
     }
+    unscoped_backups = {name for name, scope in scopes.items() if scope is None}
+    retained_backups.update(unscoped_backups)
     retained_backups.update(p.name for p in backups if p.name not in manifests)
     protected = release_references(state)
     if paths.current.is_symlink():
@@ -985,6 +1000,7 @@ def prune_history(
         "protected_releases": sorted(protected),
         "unregistered_releases_retained": len(releases) - len(owned_releases),
         "unregistered_backups_retained": len(backups) - len(registered_backups),
+        "unscoped_backups_retained": len(unscoped_backups),
     }
     if apply:
         try:
@@ -1260,6 +1276,7 @@ def package_restart_needed() -> bool:
 
 def verify_package_backend(state: dict[str, Any]) -> None:
     """A real, trusted loopback HTTPS HEAD, not just service-active or TCP-connect."""
+    diagnostics = import_module("toastweb_diagnostics")
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.set_alpn_protocols(["http/1.1"])
@@ -1269,12 +1286,13 @@ def verify_package_backend(state: dict[str, Any]) -> None:
             context.wrap_socket(tcp, server_hostname=state["domain"]) as tls,
         ):
             tls.sendall(f"HEAD / HTTP/1.1\r\nHost: {state['domain']}\r\nConnection: close\r\n\r\n".encode("ascii"))
-            with http.client.HTTPResponse(tls, method="HEAD") as response:
-                response.begin()
-                if response.status != 200:
-                    raise ToastError(f"Post-update backend HTTPS returned HTTP {response.status}.")
-    except (OSError, http.client.HTTPException) as exc:
-        raise ToastError(f"Post-update backend HTTPS verification failed ({type(exc).__name__}).") from exc
+            status = diagnostics.read_http_head_status(tls)
+            if status is None:
+                raise ToastError("Backend HTTPS returned invalid, incomplete or oversized HTTP response headers.")
+            if status != 200:
+                raise ToastError(f"Backend HTTPS returned HTTP {status}.")
+    except OSError as exc:
+        raise ToastError(f"Backend HTTPS verification failed ({type(exc).__name__}).") from exc
 
 
 def verify_backend_ready(state: dict[str, Any], *, attempts: int = 3) -> None:
@@ -1781,18 +1799,20 @@ def set_monitor(args: argparse.Namespace, paths: Paths) -> None:
         settings = import_module("toastweb_monitor").normalize_monitor(settings)
         if settings["enabled"] and settings["notify_command"]:
             validate_notifier(paths, settings["notify_command"])
-        with Transaction(paths, manage_website=False) as transaction:
+        changing_channel = old_notify != settings["notify_command"]
+        # Lock before the snapshot and through commit/rollback. A running probe
+        # holding the nonblocking lock makes the switch fail before any changes.
+        delivery_lock = health_lock(paths) if changing_channel else contextlib.nullcontext()
+        with delivery_lock, Transaction(paths, manage_website=False) as transaction:
             # Missing units are normal on first enable; a running probe must really stop.
             run(["systemctl", "stop", HEALTH_TIMER], check=transaction.health_timer_was_active)
             run(["systemctl", "stop", HEALTH_SERVICE], check=transaction.health_was_active)
             if not settings["enabled"]:
                 run(["systemctl", "disable", HEALTH_TIMER], check=transaction.health_timer_was_enabled)
-            if old_notify != settings["notify_command"] and (
-                paths.health_state.exists() or paths.health_state.is_symlink()
-            ):
-                with health_lock(paths):
-                    if paths.health_state.is_symlink():
-                        raise ToastError("Refusing a symlink at the monitor state.")
+            if changing_channel:
+                if paths.health_state.is_symlink():
+                    raise ToastError("Refusing a symlink at the monitor state.")
+                if paths.health_state.exists():
                     reset = import_module("toastweb_monitor").reset_delivery_state(read_json(paths.health_state))
                     write_atomic(paths.health_state, json.dumps(reset, ensure_ascii=False, indent=2) + "\n", 0o600)
             configure_health_files(paths, settings, runtime_stopped=True)
@@ -2074,19 +2094,20 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
-def load_plan_state(paths: Paths) -> dict[str, Any] | None:
+def load_plan_state(paths: Paths) -> tuple[dict[str, Any] | None, Literal["loaded", "absent", "unreadable"]]:
     try:
-        return load_state(paths)
+        state = load_state(paths)
     except PermissionError:
-        return None
+        return None, "unreadable"
     except ToastError as exc:
         if isinstance(exc.__cause__, PermissionError):
-            return None
+            return None, "unreadable"
         raise
+    return state, "loaded" if state is not None else "absent"
 
 
 def build_plan(args: argparse.Namespace, paths: Paths) -> dict[str, Any]:
-    old = load_plan_state(paths)
+    old, state_source = load_plan_state(paths)
     if old and (old["domain"] != args.domain or old["port"] != args.port):
         raise ToastError(
             "V1 manages one site. Domain/port migration requires an explicit manual plan; existing service was not changed."
@@ -2124,6 +2145,12 @@ def build_plan(args: argparse.Namespace, paths: Paths) -> dict[str, Any]:
         "package_restart_policy": "default off; reinstall preserves the existing policy unless explicit",
         "monitor_enabled": bool(monitor["enabled"]),
         "monitor_policy": "default off; existing monitoring settings are preserved on reinstall",
+        "existing_state": state_source,
+        "warnings": (
+            ["Existing site configuration is unreadable; using first-install defaults and explicit options only."]
+            if state_source == "unreadable"
+            else []
+        ),
         "keep_releases": keep_releases,
         "keep_backups": keep_backups,
         "service": SERVICE,

@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 import toastweb as tw
@@ -133,14 +134,15 @@ class HistoryTests(unittest.TestCase):
         os.utime(directory, ns=(number * 10**9, number * 10**9))
         return directory
 
-    def backup(self, number: int, refs: list[str], *, legacy: bool = False) -> Path:
+    def backup(self, number: int, refs: list[str], *, legacy: bool = False, scope: str | None = "website") -> Path:
         directory = self.paths.backups / self.identifier(number)
         if legacy:
             tw.write_atomic(directory / "1", json.dumps({"managed_by": tw.OWNER, "active_release": refs[0]}), 0o600)
         else:
-            tw.write_atomic(
-                directory / "manifest.json", json.dumps({"managed_by": tw.OWNER, "release_refs": refs}), 0o600
-            )
+            marker: dict[str, str | list[str]] = {"managed_by": tw.OWNER, "release_refs": refs}
+            if scope is not None:
+                marker["scope"] = scope
+            tw.write_atomic(directory / "manifest.json", json.dumps(marker), 0o600)
         os.utime(directory, ns=(number * 10**9, number * 10**9))
         return directory
 
@@ -221,7 +223,7 @@ class HistoryTests(unittest.TestCase):
     def test_retention_bounds_and_invalid_backup_references(self) -> None:
         for value in (0, -1, 51, True, "5"):
             with self.subTest(value=value), self.assertRaises(tw.ToastError):
-                tw.prune_history(self.paths, value, 1)
+                tw.prune_history(self.paths, cast(int, value), 1)
         directory = self.backup(1, [])
         for metadata in (
             {"managed_by": tw.OWNER},
@@ -250,24 +252,106 @@ class HistoryTests(unittest.TestCase):
         ):
             tw.post_success_cleanup(self.paths)
         self.assertIn("publication succeeded", output.getvalue())
-        self.assertEqual(tw.load_state(self.paths)["active_release"], self.identifier(8))
+        state = tw.load_state(self.paths)
+        assert state is not None
+        self.assertEqual(state["active_release"], self.identifier(8))
+
+    def publish_fixture(self) -> str:
+        source = self.paths.at("/source-site")
+        tw.write_atomic(source / "index.html", "fresh build")
+        return tw.create_release(self.paths, source, "Title", "Desc", "docs.example.org", builtin=False)
 
     def test_release_with_ancient_source_mtime_keeps_creation_order(self) -> None:
-        source = self.paths.at("/ancient-site")
-        tw.write_atomic(source / "index.html", "fresh build from old mtime dir")
+        newest = self.publish_fixture()
+        older = self.identifier(6)
         ancient_ns = 946_684_800 * 10**9  # 2000-01-01T00:00:00Z
-        os.utime(source / "index.html", ns=(ancient_ns, ancient_ns))
-        os.utime(source, ns=(ancient_ns, ancient_ns))
-
-        newest = tw.create_release(self.paths, source, "Title", "Desc", "docs.example.org", builtin=False)
         os.utime(self.paths.releases / newest, ns=(ancient_ns, ancient_ns))
-        self.state["previous_release"] = self.identifier(8)
-        self.state["active_release"] = newest
-        self.save_state()
+        os.utime(self.paths.releases / older, ns=(ancient_ns + 10**9, ancient_ns + 10**9))
 
         plan = tw.prune_history(self.paths, 1, 1)
+        self.assertTrue({newest, older}.isdisjoint(plan["protected_releases"]))
         self.assertNotIn(newest, plan["remove_releases"])
-        self.assertIn(self.identifier(6), plan["remove_releases"])
+        self.assertIn(older, plan["remove_releases"])
+
+    def test_release_id_collision_preserves_existing_release_and_orphan_record(self) -> None:
+        collision = self.paths.releases / self.identifier(1)
+        orphan = self.paths.release_records / (self.identifier(9) + ".json")
+        tw.write_atomic(orphan, "original record")
+        now = tw.dt.datetime(2026, 1, 1, tzinfo=tw.dt.timezone.utc)
+        with (
+            mock.patch.object(tw.dt, "datetime") as clock,
+            mock.patch.object(tw.uuid, "uuid4", side_effect=[mock.Mock(hex=f"{n:08x}") for n in (1, 9, 10)]),
+        ):
+            clock.now.return_value = now
+            release = self.publish_fixture()
+        self.assertEqual(release, self.identifier(10))
+        self.assertEqual((collision / "index.html").read_text(), "static content")
+        self.assertEqual(orphan.read_text(), "original record")
+        self.assertEqual((self.paths.releases / release / "index.html").read_text(), "fresh build")
+        self.assertFalse(list(self.paths.releases.glob(".staging-*")))
+
+    def test_failed_release_move_does_not_clean_up_the_existing_target(self) -> None:
+        real_replace = tw.os.replace
+        collisions: list[Path] = []
+
+        def fail_move(source: Path, target: Path) -> None:
+            if target.parent == self.paths.releases:
+                collisions.append(target)
+                target.mkdir()
+                (target / "index.html").write_text("pre-existing data", encoding="utf-8")
+                raise FileExistsError("release move failed")
+            real_replace(source, target)
+
+        with mock.patch.object(tw.os, "replace", side_effect=fail_move), self.assertRaises(FileExistsError):
+            self.publish_fixture()
+        self.assertEqual(len(collisions), 1)
+        self.assertEqual((collisions[0] / "index.html").read_text(), "pre-existing data")
+        self.assertFalse(list(self.paths.releases.glob(".staging-*")))
+
+    def test_failed_registration_only_cleans_up_the_new_release(self) -> None:
+        before = set(self.paths.releases.iterdir())
+        write_atomic = tw.write_atomic
+
+        def fail_registration(path: Path, content: str, mode: int = 0o644) -> None:
+            if path.parent == self.paths.release_records:
+                raise OSError("registration failed")
+            write_atomic(path, content, mode)
+
+        with (
+            mock.patch.object(tw, "write_atomic", side_effect=fail_registration),
+            self.assertRaisesRegex(OSError, "registration failed"),
+        ):
+            self.publish_fixture()
+        self.assertEqual(set(self.paths.releases.iterdir()), before)
+
+    def test_transaction_does_not_reuse_or_clean_up_leftover_staging(self) -> None:
+        transaction = tw.Transaction(self.paths)
+        stale = self.paths.backups / (".staging-" + transaction.backup.name) / "keep"
+        tw.write_atomic(stale, "pre-existing data")
+        with (
+            mock.patch.object(tw, "run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+            contextlib.redirect_stdout(io.StringIO()),
+            transaction,
+        ):
+            self.assertTrue((transaction.backup / "manifest.json").is_file())
+        self.assertEqual(stale.read_text(), "pre-existing data")
+
+    def test_legacy_unscoped_backups_and_their_references_are_retained(self) -> None:
+        website_backup = self.backup(1, [self.identifier(3)], scope=None)
+        monitor_snapshot = self.backup(2, [self.identifier(4)], scope=None)
+        plan = tw.prune_history(self.paths, 1, 1)
+        self.assertEqual(plan["remove_backups"], [])
+        self.assertEqual(plan["unscoped_backups_retained"], 2)
+
+        superseded_website_backup = self.backup(3, [])
+        current_website_backup = self.backup(4, [])
+        result = tw.prune_history(self.paths, 1, 1, apply=True)
+        self.assertEqual(result["remove_backups"], [superseded_website_backup.name])
+        self.assertTrue(current_website_backup.exists())
+        self.assertTrue(website_backup.exists())
+        self.assertTrue(monitor_snapshot.exists())
+        self.assertTrue((self.paths.releases / self.identifier(3)).exists())
+        self.assertTrue((self.paths.releases / self.identifier(4)).exists())
 
     def test_monitor_backups_do_not_evict_website_backups(self) -> None:
         website_backup = self.backup(1, [self.identifier(3)])
@@ -311,6 +395,8 @@ class HistoryTests(unittest.TestCase):
         directory = self.backup(1, [])
         for bad in (
             {"managed_by": tw.OWNER, "scope": "other", "release_refs": []},
+            {"managed_by": tw.OWNER, "scope": None, "release_refs": []},
+            {"managed_by": tw.OWNER, "scope": [], "release_refs": []},
             {"managed_by": tw.OWNER, "scope": "website", "created_at_ns": "bad", "release_refs": []},
             {"managed_by": tw.OWNER, "scope": "website", "created_at_ns": True, "release_refs": []},
             {"managed_by": tw.OWNER, "scope": "website", "created_at_ns": -1, "release_refs": []},
@@ -362,7 +448,9 @@ class RedirectPolicyTests(unittest.TestCase):
                 config,
             )
             self.assertNotIn("https://$host", config)
-            self.assertEqual(tw.load_state(self.paths)["http_redirect"], mode == "enable")
+            state = tw.load_state(self.paths)
+            assert state is not None
+            self.assertEqual(state["http_redirect"], mode == "enable")
 
     def test_failed_config_check_restores_state_and_configuration(self) -> None:
         before = self.paths.config.read_bytes(), self.paths.state.read_bytes()
@@ -406,7 +494,7 @@ class ReviewRenderTests(unittest.TestCase):
                 self.assertIn(f"LimitNOFILE={tw.file_limit(count)}", tw.render_unit(count))
         for count in (0, 63, 8193, True, "2048"):
             with self.subTest(count=count), self.assertRaises(tw.ToastError):
-                tw.validate_connections(count)
+                tw.validate_connections(cast(int, count))
 
     def test_plan_connection_and_retention_options_are_nonmutating(self) -> None:
         with mock.patch.object(tw, "run") as runner, contextlib.redirect_stdout(io.StringIO()) as output:

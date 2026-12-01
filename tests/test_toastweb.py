@@ -635,13 +635,18 @@ class TransactionAndPlanRegressionTests(unittest.TestCase):
             mock.patch.object(tw, "activate_release"),
             mock.patch.object(tw, "http_probe"),
             mock.patch.object(tw, "run", side_effect=fake_run),
-            mock.patch.object(tw, "verify_backend_ready", side_effect=tw.ToastError("TLS probe failed")),
+            mock.patch.object(tw.ssl, "create_default_context") as factory,
+            mock.patch.object(tw.socket, "create_connection") as connect,
+            mock.patch.object(tw.time, "sleep"),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            with self.assertRaisesRegex(tw.ToastError, "TLS probe failed"):
+            tls = factory.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.recv.side_effect = [b"HTTP/1.1 200 OK\r\n", b""] * 3
+            with self.assertRaisesRegex(tw.ToastError, "incomplete.*response headers"):
                 tw.install(args, self.paths)
 
+        self.assertEqual(connect.call_count, 3)
         self.assertEqual(tw.read_json(self.paths.state)["active_release"], "20260101T000000-00000001")
         self.assertIn("previous config", self.paths.config.read_text(encoding="utf-8"))
 
@@ -674,22 +679,31 @@ class TransactionAndPlanRegressionTests(unittest.TestCase):
         self.assertTrue(plan["http_redirect"])
         self.assertTrue(plan["package_upgrade_restart"])
         self.assertTrue(plan["monitor_enabled"])
+        self.assertEqual(plan["existing_state"], "loaded")
+        self.assertEqual(plan["warnings"], [])
 
         mismatch = tw.parser().parse_args(["plan", "--domain", "other.example.org", "--email", "ops@example.org"])
         with self.assertRaisesRegex(tw.ToastError, "Domain/port migration"):
             tw.build_plan(mismatch, self.paths)
 
-        denied = tw.ToastError("Cannot read JSON")
-        denied.__cause__ = PermissionError("denied")
-        with mock.patch.object(tw, "load_state", side_effect=denied):
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
             fallback = tw.build_plan(args, self.paths)
         self.assertEqual(fallback["theme"], "docs")
         self.assertEqual(fallback["worker_connections"], 512)
         self.assertFalse(fallback["package_upgrade_restart"])
+        self.assertFalse(fallback["monitor_enabled"])
+        self.assertEqual(fallback["existing_state"], "unreadable")
+        self.assertIn("first-install defaults", fallback["warnings"][0])
+        self.assertEqual(tw.read_json(self.paths.state), existing)
 
         tw.write_atomic(self.paths.state, "{broken", 0o600)
         with self.assertRaises(tw.ToastError):
             tw.build_plan(args, self.paths)
+
+        self.paths.state.unlink()
+        fresh = tw.build_plan(args, self.paths)
+        self.assertEqual(fresh["existing_state"], "absent")
+        self.assertEqual(fresh["warnings"], [])
 
 
 if __name__ == "__main__":

@@ -361,6 +361,7 @@ class HealthIntegrationTests(unittest.TestCase):
 
         self.check()
         self.assertEqual(self.delivery.call_count, 2)
+        self.assertEqual(self.delivery.call_args.args[1]["notify_command"], notifier)
         self.assertIsNotNone(tw.read_json(self.paths.health_state)["alerted_signature"])
 
         # Same notifier keeps dedup intact.
@@ -379,6 +380,76 @@ class HealthIntegrationTests(unittest.TestCase):
         with self.assertRaises(tw.ToastError):
             tw.set_monitor(tw.parser().parse_args(["monitor", "enable", "--clear-notifier"]), self.paths)
         self.assertEqual(self.paths.health_state.read_bytes(), preserved)
+        self.assertEqual(tw.read_json(self.paths.state)["monitor"]["notify_command"], notifier)
+
+    def test_channel_switch_excludes_checks_through_config_write_and_rollback(self) -> None:
+        self.collect.side_effect = lambda *a, **k: self.report("error")
+        self.check()
+        self.check()
+        before = self.paths.state.read_bytes(), self.paths.health_state.read_bytes()
+        lock_held = False
+
+        @contextlib.contextmanager
+        def nonreentrant_lock(paths: tw.Paths):
+            nonlocal lock_held
+            if lock_held:
+                raise tw.OperationBusy("simulated busy check")
+            lock_held = True
+            try:
+                yield
+            finally:
+                lock_held = False
+
+        self.health_lock.side_effect = nonreentrant_lock
+        notifier = "/etc/toastweb/notify.sh"
+        configure = tw.configure_health_files
+
+        def configure_during_check(paths: tw.Paths, settings: dict, *, runtime_stopped: bool = False) -> None:
+            # At this point the health state has been reset, but site.json still has the old channel.
+            self.assertIsNone(tw.read_json(self.paths.health_state)["alerted_signature"])
+            with self.assertRaises(tw.OperationBusy):
+                self.check()
+            configure(paths, settings, runtime_stopped=runtime_stopped)
+
+        original_copy = tw.shutil.copy2
+        state_files = (self.paths.state, self.paths.health_state)
+
+        def copy_under_lock(source: Path, target: Path) -> str | Path:
+            if source in state_files or target in state_files:
+                self.assertTrue(lock_held, "snapshot/rollback must also exclude manual checks")
+            return original_copy(source, target)
+
+        def fail_enable(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if args == ["systemctl", "enable", "--now", tw.HEALTH_TIMER]:
+                self.assertTrue(lock_held)
+                self.assertEqual(tw.read_json(self.paths.state)["monitor"]["notify_command"], notifier)
+                raise tw.ToastError("simulated timer failure")
+            return self.fake_run(args, **kwargs)
+
+        self.runner.side_effect = fail_enable
+        with (
+            mock.patch.object(tw, "validate_notifier", return_value=self.paths.at(notifier)),
+            mock.patch.object(tw, "configure_health_files", side_effect=configure_during_check),
+            mock.patch.object(tw.shutil, "copy2", side_effect=copy_under_lock),
+            self.assertRaisesRegex(tw.ToastError, "simulated timer failure"),
+        ):
+            tw.set_monitor(tw.parser().parse_args(["monitor", "enable", "--notify-command", notifier]), self.paths)
+        self.assertEqual(self.delivery.call_count, 1)
+        self.assertEqual((self.paths.state.read_bytes(), self.paths.health_state.read_bytes()), before)
+        self.assertFalse(lock_held)
+
+    def test_busy_monitor_rejects_channel_switch_before_changing_anything(self) -> None:
+        notifier = "/etc/toastweb/notify.sh"
+        self.health_lock.side_effect = tw.OperationBusy("simulated busy check")
+        before = self.paths.state.read_bytes()
+        with (
+            mock.patch.object(tw, "validate_notifier", return_value=self.paths.at(notifier)),
+            self.assertRaises(tw.OperationBusy),
+        ):
+            tw.set_monitor(tw.parser().parse_args(["monitor", "enable", "--notify-command", notifier]), self.paths)
+        self.runner.assert_not_called()
+        self.assertFalse(self.paths.backups.exists())
+        self.assertEqual(self.paths.state.read_bytes(), before)
 
     def test_manual_journal_delivery_uses_syslog_and_stdout_error_keeps_event_pending(self) -> None:
         fake_syslog = mock.Mock(LOG_INFO=6, LOG_WARNING=4, LOG_PID=1, LOG_DAEMON=24)

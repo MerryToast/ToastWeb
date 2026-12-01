@@ -36,6 +36,7 @@ CERTIFICATE_READ_LIMIT = 2 * 1024 * 1024
 ACCESS_LOG_READ_LIMIT = 64 * 1024
 ACCESS_LOG_LINE_LIMIT = 100
 DNS_RESPONSE_LIMIT = 64 * 1024
+HTTP_HEAD_LIMIT = 8192
 CAA_LOOKUP_LIMIT = 8
 PERSISTENT_UNIT_STATES = {"enabled", "static", "indirect"}
 PEM_CERTIFICATE = re.compile(
@@ -251,6 +252,21 @@ def _probe_h2(domain: str, port: int) -> dict[str, Any]:
             }
 
 
+def read_http_head_status(tls: ssl.SSLSocket) -> int | None:
+    """Read a bounded, complete HTTP/1.x head; no response body is needed for HEAD."""
+    response = bytearray()
+    while len(response) < HTTP_HEAD_LIMIT:
+        chunk = tls.recv(min(4096, HTTP_HEAD_LIMIT - len(response)))
+        if not chunk:
+            break
+        response.extend(chunk)
+        if b"\r\n\r\n" in response:
+            first_line = response.split(b"\r\n", 1)[0]
+            match = re.fullmatch(rb"HTTP/(?:1\.[01]) ([0-9]{3})(?: .*)?", first_line)
+            return int(match.group(1)) if match else None
+    return None
+
+
 def _probe_http11(domain: str, port: int) -> dict[str, Any]:
     """Make one HTTP/1.1 HEAD request on a separately negotiated connection."""
     context = ssl.create_default_context()
@@ -262,20 +278,7 @@ def _probe_http11(domain: str, port: int) -> dict[str, Any]:
             if alpn != "http/1.1":
                 return {"status": None, "alpn": alpn}
             tls.sendall(request)
-            response = b""
-            while len(response) < 8192:
-                chunk = tls.recv(4096)
-                if not chunk:
-                    break
-                response += chunk
-                if b"\r\n\r\n" in response:
-                    break
-    if b"\r\n\r\n" not in response:
-        return {"status": None, "alpn": alpn}
-    first_line = response.split(b"\r\n", 1)[0]
-    match = re.fullmatch(rb"HTTP/(?:1\.[01]) ([0-9]{3})(?: .*)?", first_line)
-    status = int(match.group(1)) if match else None
-    return {"status": status, "alpn": alpn}
+            return {"status": read_http_head_status(tls), "alpn": alpn}
 
 
 def _read_access_log(path: Path) -> list[str] | None:
@@ -357,7 +360,7 @@ def _caa_answers(domain: str) -> tuple[str, list[str], int]:
                 records.append(value)
         if records:
             return "found", records, queries
-    return "none", [], queries
+    return ("unknown" if queries < len(labels) else "none"), [], queries
 
 
 def _caa_assessment(records: list[str]) -> dict[str, Any]:

@@ -423,22 +423,40 @@ class PackageHelperTests(PackageFixture):
         with (
             mock.patch.object(tw.ssl, "create_default_context") as factory,
             mock.patch.object(tw.socket, "create_connection") as connect,
-            mock.patch.object(tw.http.client, "HTTPResponse") as response,
         ):
-            response.return_value.__enter__.return_value.status = 200
-            tw.verify_package_backend(self.state)
             context = factory.return_value
+            tls = context.wrap_socket.return_value.__enter__.return_value
+            tls.recv.side_effect = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n").read
+            tw.verify_package_backend(self.state)
             self.assertEqual(context.minimum_version, tw.ssl.TLSVersion.TLSv1_3)
+            context.set_alpn_protocols.assert_called_once_with(["http/1.1"])
             self.assertEqual(context.wrap_socket.call_args.kwargs["server_hostname"], "docs.example.org")
             self.assertEqual(connect.call_args.args[0], ("127.0.0.1", 8443))
-            tls = context.wrap_socket.return_value.__enter__.return_value
             self.assertIn(b"HEAD / HTTP/1.1", tls.sendall.call_args.args[0])
-            response.return_value.__enter__.return_value.status = 404
-            with self.assertRaises(tw.ToastError):
+            tls.recv.side_effect = io.BytesIO(b"HTTP/1.1 404 Not Found\r\n\r\n").read
+            with self.assertRaisesRegex(tw.ToastError, "HTTP 404"):
                 tw.verify_package_backend(self.state)
             connect.side_effect = tw.ssl.SSLError("bad certificate")
             with self.assertRaises(tw.ToastError):
                 tw.verify_package_backend(self.state)
+
+    def test_backend_readiness_rejects_truncated_and_oversized_http_heads(self) -> None:
+        with (
+            mock.patch.object(tw.ssl, "create_default_context") as factory,
+            mock.patch.object(tw.socket, "create_connection"),
+        ):
+            tls = factory.return_value.wrap_socket.return_value.__enter__.return_value
+            for response in (
+                b"HTTP/1.1 200 OK\r\n",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n",
+                b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 8192 + b"\r\n\r\n",
+            ):
+                with (
+                    self.subTest(response_size=len(response)),
+                    self.assertRaisesRegex(tw.ToastError, "response headers"),
+                ):
+                    tls.recv.side_effect = io.BytesIO(response).read
+                    tw.verify_backend_ready(self.state, attempts=1)
 
 
 class PackageInstallTests(PackageFixture):
